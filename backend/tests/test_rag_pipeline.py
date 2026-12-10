@@ -126,3 +126,37 @@ def test_rag_orchestrator_total_fallback_when_both_unavailable():
             assert response.web_sources == []
             assert MANDATORY_FINANCIAL_DISCLAIMER in response.disclaimer
 
+
+def test_gemini_empty_response_falls_back_to_next_model():
+    """A response with no text (e.g. thinking used the whole budget) must not crash; next model is tried."""
+    from google.genai import types
+    empty = types.GenerateContentResponse(
+        candidates=[types.Candidate(content=types.Content(role="model", parts=[]), finish_reason="MAX_TOKENS")]
+    )
+    good = types.GenerateContentResponse(
+        candidates=[types.Candidate(content=types.Content(role="model", parts=[types.Part(text="  Grounded answer.  ")]))]
+    )
+    mock_client = MagicMock()
+    mock_client.models.generate_content.side_effect = [empty, good]
+
+    with patch("app.services.gemini_service.get_gemini_client", return_value=mock_client):
+        chunks = [{"document_title": "Doc", "page_number": 1, "chunk_text": "Text"}]
+        answer = generate_document_grounded_answer("Question", chunks)
+
+    assert answer == "Grounded answer."
+    assert mock_client.models.generate_content.call_count == 2
+
+def test_gemini_all_models_empty_returns_error_message():
+    """If every model returns no text, a readable error message is returned instead of raising."""
+    from google.genai import types
+    empty = types.GenerateContentResponse(
+        candidates=[types.Candidate(content=types.Content(role="model", parts=[]), finish_reason="MAX_TOKENS")]
+    )
+    mock_client = MagicMock()
+    mock_client.models.generate_content.return_value = empty
+
+    with patch("app.services.gemini_service.get_gemini_client", return_value=mock_client):
+        answer = generate_web_grounded_answer("Question", [{"title": "T", "url": "https://rbi.org.in", "snippet": "S"}])
+
+    assert answer.startswith("Unable to generate response due to Gemini API error")
+    assert "empty response" in answer
