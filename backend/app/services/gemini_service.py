@@ -75,6 +75,69 @@ def get_language_directive(language: Optional[str]) -> str:
         return "\n\nCRITICAL LANGUAGE REQUIREMENT: You MUST formulate, explain, and write your ENTIRE response in HINDI (हिंदी) using the Devanagari script. Ensure financial concepts and rules are explained clearly in fluent, natural Hindi."
     return ""
 
+def _extract_text(response: Any) -> str:
+    """
+    Safely extracts answer text from a Gemini response.
+    `response.text` is None when the model returns no text parts, e.g. when a
+    "thinking" model spends its whole output budget on reasoning or a reply is blocked.
+    """
+    text = getattr(response, "text", None)
+    if text and text.strip():
+        return text.strip()
+
+    reason = "no text returned"
+    candidates = getattr(response, "candidates", None) or []
+    if candidates and getattr(candidates[0], "finish_reason", None):
+        reason = f"no text returned (finish_reason={candidates[0].finish_reason})"
+    else:
+        feedback = getattr(response, "prompt_feedback", None)
+        if feedback and getattr(feedback, "block_reason", None):
+            reason = f"prompt blocked ({feedback.block_reason})"
+    raise ValueError(f"Gemini returned an empty response: {reason}")
+
+def _generate_with_fallback(
+    user_prompt: str,
+    system_instruction: str,
+    model_name: Optional[str],
+    label: str
+) -> str:
+    """Calls Gemini, trying fallback models in order until one returns a usable answer."""
+    client = get_gemini_client()
+    if client is None:
+        return (
+            "Google Gemini API key is not configured in the environment. "
+            "Please configure GEMINI_API_KEY in backend/.env to generate live LLM responses.\n\n"
+            f"{MANDATORY_FINANCIAL_DISCLAIMER}"
+        )
+
+    active_model = model_name or getattr(settings, "GEMINI_MODEL", "gemini-3.5-flash-lite")
+    candidate_models = [active_model, "gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3-flash-preview"]
+    seen = set()
+    models_to_try = [m for m in candidate_models if not (m in seen or seen.add(m))]
+
+    last_err = None
+    for target_model in models_to_try:
+        try:
+            logger.info(f"Generating {label} response via Gemini ({target_model})...")
+            response = client.models.generate_content(
+                model=target_model,
+                contents=user_prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    temperature=0.2,
+                    # Thinking models count reasoning tokens against this limit, so leave
+                    # enough headroom for the visible answer too.
+                    max_output_tokens=8192
+                )
+            )
+            return _extract_text(response)
+        except Exception as e:
+            logger.warning(f"Gemini API attempt with {target_model} failed: {e}. Trying fallback...")
+            last_err = e
+
+    logger.error(f"All Gemini models failed for {label} response. Last error: {last_err}")
+    return f"Unable to generate response due to Gemini API error: {str(last_err)}"
+
 def generate_document_grounded_answer(
     question: str,
     context_chunks: List[Dict[str, Any]],
@@ -84,14 +147,6 @@ def generate_document_grounded_answer(
     """
     Generates an answer grounded strictly in retrieved financial document chunks.
     """
-    client = get_gemini_client()
-    if client is None:
-        return (
-            "Google Gemini API key is not configured in the environment. "
-            "Please configure GEMINI_API_KEY in backend/.env to generate live LLM responses.\n\n"
-            f"{MANDATORY_FINANCIAL_DISCLAIMER}"
-        )
-
     # Assemble formatted context with explicit citations
     formatted_context_parts = []
     for i, chunk in enumerate(context_chunks, 1):
@@ -116,33 +171,10 @@ OFFICIAL DOCUMENT CONTEXT:
 Please provide a clear, factual answer based strictly on the above excerpts, citing the document name and page number for each key point.
 """.strip()
 
-    active_model = model_name or getattr(settings, "GEMINI_MODEL", "gemini-3.5-flash-lite")
-    candidate_models = [active_model, "gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3-flash-preview"]
-    seen = set()
-    models_to_try = [m for m in candidate_models if not (m in seen or seen.add(m))]
-
     lang_directive = get_language_directive(language)
-    system_inst = DOCUMENT_SYSTEM_INSTRUCTION + lang_directive
-
-    last_err = None
-    for target_model in models_to_try:
-        try:
-            logger.info(f"Generating document-grounded response via Gemini ({target_model})...")
-            response = client.models.generate_content(
-                model=target_model,
-                contents=user_prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_inst,
-                    temperature=0.2,
-                    max_output_tokens=1500
-                )
-            )
-            return response.text.strip()
-        except Exception as e:
-            logger.warning(f"Gemini API attempt with {target_model} failed: {e}. Trying fallback...")
-            last_err = e
-
-    return f"Unable to generate response due to Gemini API error: {str(last_err)}"
+    return _generate_with_fallback(
+        user_prompt, DOCUMENT_SYSTEM_INSTRUCTION + lang_directive, model_name, "document-grounded"
+    )
 
 def generate_web_grounded_answer(
     question: str,
@@ -153,14 +185,6 @@ def generate_web_grounded_answer(
     """
     Generates an answer grounded in verified official regulatory web search snippets.
     """
-    client = get_gemini_client()
-    if client is None:
-        return (
-            "Google Gemini API key is not configured in the environment. "
-            "Please configure GEMINI_API_KEY in backend/.env to generate live LLM responses.\n\n"
-            f"{MANDATORY_FINANCIAL_DISCLAIMER}"
-        )
-
     formatted_web_parts = []
     for i, src in enumerate(web_sources, 1):
         title = src.get("title", "Official Source")
@@ -185,31 +209,8 @@ OFFICIAL GOVERNMENT & REGULATORY WEB SOURCES:
 Please synthesize an informative response referencing the official sources and verified URLs where applicable.
 """.strip()
 
-    active_model = model_name or getattr(settings, "GEMINI_MODEL", "gemini-3.5-flash-lite")
-    candidate_models = [active_model, "gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3-flash-preview"]
-    seen = set()
-    models_to_try = [m for m in candidate_models if not (m in seen or seen.add(m))]
-
     lang_directive = get_language_directive(language)
-    system_inst = WEB_SYSTEM_INSTRUCTION + lang_directive
-
-    last_err = None
-    for target_model in models_to_try:
-        try:
-            logger.info(f"Generating web-grounded response via Gemini ({target_model})...")
-            response = client.models.generate_content(
-                model=target_model,
-                contents=user_prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_inst,
-                    temperature=0.2,
-                    max_output_tokens=1500
-                )
-            )
-            return response.text.strip()
-        except Exception as e:
-            logger.warning(f"Gemini API attempt with {target_model} failed: {e}. Trying fallback...")
-            last_err = e
-
-    return f"Unable to generate response due to Gemini API error: {str(last_err)}"
+    return _generate_with_fallback(
+        user_prompt, WEB_SYSTEM_INSTRUCTION + lang_directive, model_name, "web-grounded"
+    )
 
