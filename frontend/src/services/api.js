@@ -23,7 +23,13 @@ const getApiBaseUrl = () => {
   return envUrl || "http://localhost:8000/api/v1";
 };
 
-const API_BASE_URL = getApiBaseUrl();
+// All backend routes live under /api/v1, so add it if the configured URL omits it
+const withApiPrefix = (url) => {
+  const trimmed = url.trim().replace(/\/+$/, "");
+  return trimmed.endsWith("/api/v1") ? trimmed : `${trimmed}/api/v1`;
+};
+
+const API_BASE_URL = withApiPrefix(getApiBaseUrl());
 
 const api = axios.create({
   baseURL: API_BASE_URL,
