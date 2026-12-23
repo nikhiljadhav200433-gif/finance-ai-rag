@@ -7,8 +7,17 @@ const isLocalhost =
     window.location.hostname === "127.0.0.1" ||
     window.location.hostname === "0.0.0.0");
 
+// All backend routes live under /api/v1. Accept a base URL configured with or
+// without that suffix (e.g. "https://finance-ai-rag.onrender.com"), otherwise
+// every request hits a missing route and the backend answers "Not Found".
+const normalizeApiUrl = (url) => {
+  if (!url) return url;
+  const trimmed = url.trim().replace(/\/+$/, "");
+  return /\/api\/v1$/.test(trimmed) ? trimmed : `${trimmed}/api/v1`;
+};
+
 const getApiBaseUrl = () => {
-  const envUrl = import.meta.env.VITE_API_BASE_URL;
+  const envUrl = normalizeApiUrl(import.meta.env.VITE_API_BASE_URL);
 
   // In production / deployed domains (e.g. *.vercel.app):
   if (typeof window !== "undefined" && !isLocalhost) {
